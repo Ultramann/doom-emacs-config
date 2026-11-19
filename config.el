@@ -24,6 +24,10 @@
 (global-set-key [C-mouse-5] #'ignore)
 (setq max-mini-window-height 1)
 (setq eldoc-echo-area-use-multiline-p 1)
+;; Text modes otherwise add `ispell-completion-at-point', which `corfu-auto'
+;; then runs on every keystroke: a `look' over the 236k-word system dictionary
+;; returning thousands of candidates per word prefix.
+(setq text-mode-ispell-word-completion nil)
 (setq projectile-auto-discover nil)
 (setq projectile-enable-caching nil)
 (defadvice! cmg/projectile-ensure-marker-a (orig-fn &rest args)
@@ -993,10 +997,11 @@ ARG, fall back to vanilla `magit-status' (the current buffer's own repo)."
 
       ;; LLM
       (:prefix ("l" . "llm")
-       :desc "Open Claude"  "c" #'cmg/open-claude-sidebar
-       :desc "Send Region"  "s" #'cmg/claude-send-region
-       :desc "Send File"    "f" #'cmg/claude-send-file
-       :desc "Fix Error"    "e" #'cmg/claude-fix-error)
+       :desc "Insert Comment" "c" #'cmg/insert-review-comment
+       :desc "Open Claude"    "t" #'cmg/open-claude-sidebar
+       :desc "Send Region"    "s" #'cmg/claude-send-region
+       :desc "Send File"      "f" #'cmg/claude-send-file
+       :desc "Fix Error"      "e" #'cmg/claude-fix-error)
 
       ;; Code
       :desc "LSP Reconnect"            "c R" #'eglot-reconnect
@@ -1523,6 +1528,36 @@ reapplies cached faces. Output depends only on (LANG, text), so this is exact."
         cached)))
   (advice-add 'markdown-get-lang-mode :around #'+markdown-get-lang-mode-memoize-a))
 
+;; `markdown-match-bold' asks "is this candidate inside inline code or a fenced
+;; block?" for every `**' candidate, and each check scans outward through the
+;; buffer. In a bold-dense document one fontification pass called
+;; `markdown-code-block-at-pos' ~4000 times, so a single keystroke — which
+;; invalidates the whole enclosing list, not one line — spent 50-160ms
+;; refontifying the window before redisplay could paint.
+;;
+;; This plain regex assigns the same faces to the same groups in one pass, with
+;; no buffer scanning: ~10ms for the same window. Narrower than the matcher it
+;; replaces: `__bold__' no longer renders (only `**bold**'), bold spanning a
+;; line break is not matched, and `**' inside an inline-code span is now
+;; styled. The markup groups keep `markdown-markup-properties' so
+;; `markdown-hide-markup' still works.
+(after! markdown-mode
+  (defconst +markdown-bold-keyword
+    '("\\(\\*\\*\\)\\([^*\n]+?\\)\\(\\*\\*\\)"
+      (1 markdown-markup-properties prepend)
+      (2 'markdown-bold-face append)
+      (3 markdown-markup-properties prepend))
+    "Scan-free replacement for the `markdown-match-bold' font-lock keyword.")
+
+  ;; Drop our own entry too, so a hot-reload re-running this block is a no-op.
+  (setq-default markdown-mode-font-lock-keywords
+                (cons +markdown-bold-keyword
+                      (seq-remove
+                       (lambda (kw)
+                         (or (eq (and (consp kw) (car kw)) 'markdown-match-bold)
+                             (equal kw +markdown-bold-keyword)))
+                       (default-value 'markdown-mode-font-lock-keywords)))))
+
 ;; ——————————————————————————————————————————————————————————————————
 ;; SQL
 ;; ——————————————————————————————————————————————————————————————————
@@ -1879,6 +1914,30 @@ reapplies cached faces. Output depends only on (LANG, text), so this is exact."
            (format "@%s:%d I'm getting this error: '%s'. How do I fix it?\n"
                    rel-file line msg)))
       (message "No Flycheck error found here!"))))
+
+(defun cmg/insert-review-comment (beg end)
+  "Insert a <!-- cmg: --> review comment for Claude.
+With an active region, open the comment on a new line below the region
+with a marker binding it to the selected lines — e.g. <!-- cmg (the 7
+lines above): --> — anchored to the comment itself so it survives edits
+elsewhere in the file; the region's text is left untouched.  With no
+region, open a plain comment on a new line below point.  Either way,
+enters insert mode inside the comment body."
+  (interactive (if (use-region-p)
+                   (list (region-beginning) (region-end))
+                 (list nil nil)))
+  (let ((span (and beg (count-lines beg end))))
+    (when beg
+      (goto-char end)
+      ;; linewise selections end at the next line's start; step back
+      (when (and (bolp) (> end beg)) (backward-char 1)))
+    (end-of-line)
+    (newline)
+    (insert (cond ((null span) "<!-- cmg:  -->")
+                  ((= span 1) "<!-- cmg (the line above):  -->")
+                  (t (format "<!-- cmg (the %d lines above):  -->" span))))
+    (backward-char 4)
+    (evil-insert-state)))
 
 
 ;; ——————————————————————————————————————————————————————————————————

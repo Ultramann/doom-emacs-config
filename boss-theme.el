@@ -156,6 +156,7 @@
    (markdown-pre-face :background base3 :extend t)
    (markdown-italic-face :foreground fg :slant 'italic)
    (markdown-bold-face :foreground fg :weight 'bold)
+   (markdown-comment-face :foreground yellow)
    ;; Transient (magit menu)
    (transient-heading :foreground blue)
    (transient-key-stack :foreground orange)
