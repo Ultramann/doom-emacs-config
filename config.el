@@ -2635,6 +2635,15 @@ lines that were split by terminal overflow (1-space indent after dedent)."
 (defvar cmg/next-event-cache "")
 (defvar cmg/tab-bar-branch-cache "")
 
+;; Pure stats core (functional core); this file is the imperative shell.
+(load! "tab-bar-stats")
+(defvar cmg/tab-bar-stats-process nil
+  "The in-flight async stats subprocess, or nil.")
+(defvar cmg/tab-bar-stats-process-start nil
+  "`float-time' when `cmg/tab-bar-stats-process' was launched.")
+(defconst cmg/tab-bar-stats-deadline 5.0
+  "Seconds after which a still-running stats subprocess is killed.")
+
 (defun cmg/format-bytes-rate (bps)
   "Format BPS as human-readable rate (max 4 chars)."
   (cond
@@ -2746,79 +2755,108 @@ lines that were split by terminal overflow (1-space indent after dedent)."
      nil)))
 
 
-(defun cmg/update-tab-bar-branch ()
-  "Update the cached git branch for the tab bar."
-  (let ((root (or (projectile-project-root) default-directory)))
-    (setq cmg/tab-bar-branch-cache
-          (let ((branch (string-trim
-                         (shell-command-to-string
-                          (format "git -C %s rev-parse --abbrev-ref HEAD 2>/dev/null"
-                                  (shell-quote-argument root))))))
-            (if (string-empty-p branch) ""
-              (let* ((color (doom-color 'base7))
-                     (face (list :foreground color))
-                     (icon (nerd-icons-devicon "nf-dev-git_branch" :face face))
-                     (max-len 40)
-                     (display-branch (if (> (length branch) max-len)
-                                         (concat (substring branch 0 (- max-len 3)) "...")
-                                       branch)))
-                (concat "  " icon
-                        (propertize (concat " " display-branch)
-                                    'face face
-                                    'help-echo branch))))))))
+(defun cmg/render-tab-bar-branch (branch)
+  "Return the propertized tab-bar segment for git BRANCH, or \"\" when empty."
+  (if (string-empty-p branch)
+      ""
+    (let* ((color (doom-color 'base7))
+           (face (list :foreground color))
+           (icon (nerd-icons-devicon "nf-dev-git_branch" :face face))
+           (max-len 40)
+           (display-branch (if (> (length branch) max-len)
+                               (concat (substring branch 0 (- max-len 3)) "...")
+                             branch)))
+      (concat "  " icon
+              (propertize (concat " " display-branch)
+                          'face face
+                          'help-echo branch)))))
+
+(defun cmg/render-tab-bar-stats (stats)
+  "Return the propertized stats string from a STATS plist.
+STATS is the return value of `cmg/compute-tab-bar-stats'."
+  (let ((batt (plist-get stats :batt))
+        (cpu-pct (plist-get stats :cpu-pct))
+        (mem-pct (plist-get stats :mem-pct))
+        (in-rate (plist-get stats :in-rate))
+        (out-rate (plist-get stats :out-rate)))
+    (concat (unless (string-empty-p batt)
+              (cmg/pad-stat (format "BAT %s" batt) 10))
+            (cmg/pad-stat (format "CPU %.0f%%" cpu-pct) 10)
+            (cmg/pad-stat (format "MEM %.0f%%" mem-pct) 10)
+            (cmg/pad-stat (format "NET ↓%-4s ↑%-4s"
+                                  (cmg/format-bytes-rate in-rate)
+                                  (cmg/format-bytes-rate out-rate)) 20)
+            (propertize (concat (format-time-string "%m-%d") " "
+                                (string-trim (format-time-string "%l:%M %p")) "  ")
+                        'face `(:foreground ,(doom-color 'base7))))))
+
+(defun cmg/tab-bar-stats-command (root)
+  "Return the `sh -c' script emitting delimited stats, git branch from ROOT."
+  (concat
+   "echo '===CPU==='; ps -A -o %cpu= | awk '{s+=$1} END {printf \"%.1f\", s}'; echo; "
+   "echo '===VM==='; vm_stat; "
+   "echo '===NET==='; netstat -bI en0 | awk 'NR==2 {print $7, $10}'; "
+   "echo '===BATT==='; pmset -g batt | grep -o '[0-9]*%'; "
+   "echo '===BRANCH==='; git -C " (shell-quote-argument root)
+   " rev-parse --abbrev-ref HEAD 2>/dev/null"))
+
+(defun cmg/tab-bar-stats-sentinel (proc _event)
+  "Parse finished stats PROC output into the tab-bar caches, then clean up.
+Side effects: updates `cmg/tab-bar-stats-cache', `cmg/tab-bar-branch-cache' and
+the network counters, forces a mode-line update, kills the process buffer, and
+clears `cmg/tab-bar-stats-process' when PROC is still the current probe.  A
+parse error is caught so it can never disable the stats timer."
+  (when (memq (process-status proc) '(exit signal))
+    (let ((buf (process-buffer proc)))
+      (unwind-protect
+          (when (buffer-live-p buf)
+            (condition-case err
+                (let* ((raw (with-current-buffer buf (buffer-string)))
+                       (now (float-time))
+                       (stats (cmg/compute-tab-bar-stats
+                               raw cmg/hw-memsize cmg/hw-ncpu
+                               cmg/net-prev-in cmg/net-prev-out cmg/net-prev-time now)))
+                  (setq cmg/net-prev-in (plist-get stats :in-bytes)
+                        cmg/net-prev-out (plist-get stats :out-bytes)
+                        cmg/net-prev-time now
+                        cmg/tab-bar-stats-cache (cmg/render-tab-bar-stats stats)
+                        cmg/tab-bar-branch-cache (cmg/render-tab-bar-branch
+                                                  (plist-get stats :branch)))
+                  (force-mode-line-update t))
+              (error (message "tab-bar-stats: %S" err))))
+        (when (buffer-live-p buf) (kill-buffer buf))
+        ;; Only disown PROC if it is still the current probe: a probe killed on
+        ;; deadline runs its sentinel after the replacement is already stored,
+        ;; and clearing the var then would let a second probe launch alongside.
+        (when (eq cmg/tab-bar-stats-process proc)
+          (setq cmg/tab-bar-stats-process nil
+                cmg/tab-bar-stats-process-start nil))))))
 
 (defun cmg/update-tab-bar-stats ()
-  "Refresh the cached system stats string."
-  (let ((default-directory (if (file-directory-p default-directory) default-directory "~/")))
-  (cmg/update-tab-bar-branch)
-  (unless cmg/hw-memsize
-    (setq cmg/hw-memsize
-          (string-to-number (string-trim (shell-command-to-string "sysctl -n hw.memsize"))))
-    (setq cmg/hw-ncpu
-          (string-to-number (string-trim (shell-command-to-string "sysctl -n hw.ncpu")))))
-  (let* (;; CPU: sum per-process usage, divide by core count
-         (cpu-raw (string-to-number
-                   (string-trim
-                    (shell-command-to-string "ps -A -o %cpu= | awk '{s+=$1} END {printf \"%.1f\", s}'"))))
-         (cpu-pct (/ cpu-raw (max 1 cmg/hw-ncpu)))
-         ;; Memory: App Memory + Wired + Compressed (matches Activity Monitor)
-         (vm-out (shell-command-to-string "vm_stat"))
-         (page-size (if (string-match "page size of \\([0-9]+\\)" vm-out)
-                        (string-to-number (match-string 1 vm-out)) 16384))
-         (active (if (string-match "Pages active:[ \t]+\\([0-9]+\\)\\." vm-out)
-                     (string-to-number (match-string 1 vm-out)) 0))
-         (wired (if (string-match "Pages wired down:[ \t]+\\([0-9]+\\)\\." vm-out)
-                    (string-to-number (match-string 1 vm-out)) 0))
-         (compressed (if (string-match "Pages occupied by compressor:[ \t]+\\([0-9]+\\)\\." vm-out)
-                         (string-to-number (match-string 1 vm-out)) 0))
-         (mem-used (* (float (+ active wired compressed)) page-size))
-         (mem-pct (* 100.0 (/ mem-used cmg/hw-memsize)))
-         ;; Network
-         (net-out (shell-command-to-string "netstat -bI en0 | awk 'NR==2 {print $7, $10}'"))
-         (net-parts (split-string (string-trim net-out)))
-         (now (float-time))
-         (in-bytes (string-to-number (or (nth 0 net-parts) "0")))
-         (out-bytes (string-to-number (or (nth 1 net-parts) "0")))
-         (dt (if cmg/net-prev-time (max 0.1 (- now cmg/net-prev-time)) 1.0))
-         (in-rate (if (> cmg/net-prev-in 0) (/ (max 0 (- in-bytes cmg/net-prev-in)) dt) 0))
-         (out-rate (if (> cmg/net-prev-out 0) (/ (max 0 (- out-bytes cmg/net-prev-out)) dt) 0)))
-    (setq cmg/net-prev-in in-bytes
-          cmg/net-prev-out out-bytes
-          cmg/net-prev-time now)
-    (let* ((batt-raw (string-trim (shell-command-to-string
-                      "pmset -g batt | grep -o '[0-9]*%'")))
-           (batt-str (if (string-empty-p batt-raw) "" (format "BAT %s" batt-raw))))
-      (setq cmg/tab-bar-stats-cache
-            (concat (unless (string-empty-p batt-str)
-                      (cmg/pad-stat batt-str 10))
-                    (cmg/pad-stat (format "CPU %.0f%%" cpu-pct) 10)
-                    (cmg/pad-stat (format "MEM %.0f%%" mem-pct) 10)
-                    (cmg/pad-stat (format "NET ↓%-4s ↑%-4s"
-                                          (cmg/format-bytes-rate in-rate)
-                                          (cmg/format-bytes-rate out-rate)) 20)
-                    (propertize (concat (format-time-string "%m-%d") " " (string-trim (format-time-string "%l:%M %p")) "  ")
-                                'face `(:foreground ,(doom-color 'base7)))))))
-  (force-mode-line-update t)))
+  "Launch one async system-stats probe for the tab bar.
+Imperative shell around `cmg/compute-tab-bar-stats'; never blocks the main
+thread.  Skips launching while a probe is in flight, and kills one that
+overran `cmg/tab-bar-stats-deadline' so a hung probe cannot stack up."
+  (let* ((root (let ((d (or (ignore-errors (projectile-project-root))
+                            default-directory)))
+                 (if (and d (file-directory-p d)) d "~/")))
+         (busy (and cmg/tab-bar-stats-process
+                    (process-live-p cmg/tab-bar-stats-process))))
+    (when (and busy cmg/tab-bar-stats-process-start
+               (> (- (float-time) cmg/tab-bar-stats-process-start)
+                  cmg/tab-bar-stats-deadline))
+      (delete-process cmg/tab-bar-stats-process)
+      (setq cmg/tab-bar-stats-process nil busy nil))
+    (unless busy
+      (let ((proc (make-process
+                   :name "tab-bar-stats"
+                   :buffer (generate-new-buffer " *tab-bar-stats*")
+                   :command (list "sh" "-c" (cmg/tab-bar-stats-command root))
+                   :noquery t
+                   :connection-type 'pipe
+                   :sentinel #'cmg/tab-bar-stats-sentinel)))
+        (setq cmg/tab-bar-stats-process proc
+              cmg/tab-bar-stats-process-start (float-time))))))
 
 ;; Claude Code state detection via terminal title.
 ;; Claude Code sets the terminal title while working (spinner chars: ⠐ ⠂ etc.)
@@ -2988,6 +3026,9 @@ nav, click) counts as an action, which acknowledges it too."
   (let ((bg (doom-color 'bg-alt)))
     (dolist (face '(tab-bar tab-bar-tab tab-bar-tab-inactive))
       (set-face-attribute face nil :box `(:line-width 4 :color ,bg))))
+  (unless cmg/hw-memsize
+    (setq cmg/hw-memsize (string-to-number (string-trim (shell-command-to-string "sysctl -n hw.memsize")))
+          cmg/hw-ncpu (string-to-number (string-trim (shell-command-to-string "sysctl -n hw.ncpu")))))
   (run-with-timer 1 1 #'cmg/update-tab-bar-stats)
   (run-with-timer 0.5 60 #'cmg/update-next-event)
   ;; Visual cue when Emacs is unfocused: orange window dividers + tab-bar underline
