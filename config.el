@@ -786,13 +786,38 @@ Skips if the current workspace already has sidebar buffers."
               (switch-to-buffer (doom-fallback-buffer))
               (cmg/enforce-sidebar-width))))))
 
-  ;; Refresh magit status when saving a buffer (skip when many changes to avoid lag)
+  (defun cmg/magit-sequence-in-progress-p ()
+    "Non-nil if a merge, rebase, am, or cherry-pick/revert sequence is underway."
+    (or (magit-merge-in-progress-p)
+        (magit-rebase-in-progress-p)
+        (magit-am-in-progress-p)
+        (magit-sequencer-in-progress-p)))
+
+  ;; During a sequence the index holds the whole merged branch, so a full status
+  ;; refresh is very slow; skip the on-save refresh until the sequence ends.
   (defun cmg/after-save-refresh-magit-h ()
     (when-let ((buf (magit-get-mode-buffer 'magit-status-mode)))
       (with-current-buffer buf
-        (when (< (length (magit-unstaged-files)) 50)
+        (when (and (not (cmg/magit-sequence-in-progress-p))
+                   (< (length (magit-unstaged-files)) 50))
           (magit-refresh)))))
   (add-hook 'after-save-hook #'cmg/after-save-refresh-magit-h)
+
+  ;; During a sequence, render the staged section as a diffstat instead of full
+  ;; hunks: the merged-in branch can be hundreds of thousands of lines, which
+  ;; freezes the status buffer.  The `--stat' summary renders near-instantly.
+  (defadvice! cmg/magit-staged-diffstat-during-sequence-a (orig-fn)
+    "Show the staged section as a `--stat' summary while a Git sequence runs."
+    :around #'magit-insert-staged-changes
+    (if (and (cmg/magit-sequence-in-progress-p)
+             (magit-anything-staged-p)
+             (not (magit-bare-repo-p)))
+        (magit-insert-section (staged)
+          (magit-insert-heading t "Staged changes (diffstat — sequence in progress)")
+          (magit--insert-diff nil
+            "diff" "--cached" magit-buffer-diff-args "--stat" "--no-prefix"
+            "--" magit-buffer-diff-files))
+      (funcall orig-fn)))
   ;; Always expand these sections in magit status
   (setq magit-section-initial-visibility-alist
         '((unstaged . show)
