@@ -428,7 +428,10 @@ Skips if the current workspace already has sidebar buffers."
         ;; Undedicate all windows so delete-other-windows can clean up
         (dolist (win (window-list))
           (set-window-dedicated-p win nil))
-        (delete-other-windows)
+        ;; Ignore window parameters too, so a sidebar window never survives the
+        ;; wipe and take the dashboard (see cmg/delete-other-windows-a).
+        (let ((ignore-window-parameters t))
+          (delete-other-windows))
         (switch-to-buffer (doom-fallback-buffer))
         (setq default-directory project-dir)
         (cmg/create-sidebar-terminal project-dir)
@@ -1139,7 +1142,119 @@ ARG, fall back to vanilla `magit-status' (the current buffer's own repo)."
       (setq cmg/last-main-window win))))
 (add-hook 'window-selection-change-functions #'cmg/track-last-main-window-h)
 
+;; — Sidebar position lock —
+;; `cmg/enforce-sidebar-width' locks the sidebar's width; this locks its side.
+;; Two window states break the invariant that the sidebar is the frame's
+;; rightmost column with at least one main window beside it:
+;;   1. `delete-other-windows' run from the sidebar deletes every main window.
+;;      `no-delete-other-windows' keeps the sidebar alive but does not protect
+;;      its neighbours, so the sidebar is left holding the whole frame.
+;;   2. `display-buffer' then has to split that lone dedicated window, and
+;;      `split-window-sensibly' gives the new main window the right half —
+;;      stranding the sidebar on the left, where the width lock sizes it to
+;;      `cmg/sidebar-width' and makes the wrong side look deliberate.
 
+(defun cmg/sidebar-misplaced-p ()
+  "Return non-nil if any window sits to the right of the top sidebar window."
+  (when-let ((win (cmg/sidebar-top-window)))
+    (let ((col (window-left-column win)))
+      (cl-some (lambda (w) (> (window-left-column w) col)) (window-list)))))
+
+(defun cmg/sidebar-repair-buffer ()
+  "Return the buffer a recreated main window should show.
+Prefers the current perspective's most recently used real buffer, so a
+rebuild never pulls another workspace's buffer into view.  Falls back to the
+dashboard."
+  (or (cl-find-if (lambda (b)
+                    (and (doom-real-buffer-p b)
+                         (not (cmg/sidebar-buffer-p b))
+                         (or (not (bound-and-true-p persp-mode))
+                             (persp-contain-buffer-p b))))
+                  (buffer-list))
+      (doom-fallback-buffer)))
+
+(defun cmg/repair-sidebar-layout ()
+  "Re-place the sidebar panes in a fresh column at the frame's right edge.
+Deletes the misplaced sidebar windows and re-splits `frame-root-window',
+which preserves the main windows' own arrangement.  When no main window is
+left, the lone sidebar window is repurposed as the main window first.  The
+bottom pane is recreated at its previous height.  No-op while the sidebar is
+already rightmost and has a main window beside it."
+  (interactive)
+  (let ((top (cmg/sidebar-top-window)))
+    (when (and top (or (cmg/sidebar-misplaced-p) (null (cmg/main-windows))))
+      (let* ((bot (cmg/sidebar-bottom-window))
+             (top-buf (window-buffer top))
+             (bot-buf (and bot (window-buffer bot)))
+             (bot-height (and bot (window-height bot))))
+        ;; Demote both panes so they can be deleted or given a main buffer.
+        (dolist (win (list bot top))
+          (when (window-live-p win) (cmg/clear-sidebar-window-params win)))
+        (if (cmg/main-windows)
+            ;; Mains survive — drop the sidebar column, ceding its space to them.
+            (dolist (win (list bot top))
+              (when (window-live-p win) (delete-window win)))
+          ;; No mains left — the sidebar window becomes the main window.
+          (when (window-live-p bot) (delete-window bot))
+          (let ((buf (cmg/sidebar-repair-buffer)))
+            (set-window-buffer top buf)
+            ;; `set-window-buffer' bypasses the hooks that adopt a buffer into
+            ;; the current perspective, and a buffer belonging to none passes
+            ;; no perspective's `buffer-predicate' — which makes it a candidate
+            ;; for every workspace's windows.  Claim it here.
+            (when (and (bound-and-true-p persp-mode) (doom-real-buffer-p buf))
+              (persp-add-buffer buf)))
+          (select-window top))
+        (let ((new (split-window (frame-root-window) (- cmg/sidebar-width) 'right)))
+          (set-window-buffer new top-buf)
+          (cmg/set-sidebar-window-params new)
+          (when bot-buf
+            (let ((bot-win (split-window new (- bot-height) 'below)))
+              (set-window-buffer bot-win bot-buf)
+              (cmg/set-sidebar-window-params bot-win)
+              (set-window-parameter bot-win 'side-drawer-bottom t))))
+        (cmg/enforce-sidebar-width)))))
+
+(defvar cmg/sidebar-repair-timer nil)
+(defvar cmg/sidebar-repairing nil)
+
+(defun cmg/sidebar-repair-timer-fn ()
+  "Run the queued sidebar layout repair, guarding against re-entry."
+  (setq cmg/sidebar-repair-timer nil)
+  (unless (active-minibuffer-window)
+    (let ((cmg/sidebar-repairing t))
+      (with-demoted-errors "Sidebar repair failed: %S"
+        (cmg/repair-sidebar-layout)))))
+
+(defun cmg/schedule-sidebar-repair-h (&rest _)
+  "Queue a sidebar layout repair for the next idle moment.
+Deferred so the repair never runs inside the hook that detected the problem,
+and debounced so a burst of window changes repairs the layout once."
+  (unless (or cmg/sidebar-repairing cmg/sidebar-repair-timer)
+    (setq cmg/sidebar-repair-timer
+          (run-with-idle-timer 0 nil #'cmg/sidebar-repair-timer-fn))))
+(add-hook 'window-configuration-change-hook #'cmg/schedule-sidebar-repair-h)
+
+(defun cmg/delete-other-windows-a (fn &rest args)
+  "Consolidate the main windows when `delete-other-windows' runs from the sidebar.
+Deleting the main windows would strand the sidebar alone in the frame, so
+collapse them to a single main window — the last one focused — instead.
+
+Steps aside while `ignore-window-parameters' is non-nil.  A caller that binds
+it is asking for a genuinely single-window frame, protective window
+parameters included: `persp-delete-other-windows' needs one before
+`window-state-put' can restore a perspective's window configuration, and
+leaving the sidebar standing there fails the restore outright."
+  (if (or ignore-window-parameters
+          (not (cmg/sidebar-window-p (window-normalize-window (car args) t))))
+      (apply fn args)
+    (let ((keep (or (cl-find cmg/last-main-window (cmg/main-windows))
+                    (car (cmg/main-windows)))))
+      (dolist (win (cmg/main-windows))
+        (unless (eq win keep) (delete-window win)))
+      (cmg/repair-sidebar-layout)
+      (cmg/enforce-sidebar-width))))
+(advice-add 'delete-other-windows :around #'cmg/delete-other-windows-a)
 
 (defun cmg/move-buffer-to (direction)
   "Move current buffer to the window in DIRECTION.
@@ -2077,17 +2192,30 @@ enters insert mode inside the comment body."
           (lambda () (not (eq (current-buffer) (doom-fallback-buffer)))))
 
 ;; Prevent sidebar buffers from appearing in non-sidebar windows
-(set-frame-parameter nil 'buffer-predicate
-                     (lambda (buf)
-                       (if (cmg/sidebar-window-p (selected-window))
-                           t
-                         (not (cmg/sidebar-buffer-p buf)))))
+(defun cmg/non-sidebar-buffer-predicate (buf)
+  "Return non-nil unless BUF is a sidebar buffer.
+Stops `other-buffer' and `switch-to-prev-buffer' from ever auto-selecting a
+terminal or search buffer: landing one in a main window makes
+`cmg/sidebar-window-p' reclassify that window as a sidebar, which drops it
+out of `cmg/main-windows' and wedges the layout.  Excluding them everywhere
+costs nothing, because the sidebar's own panes are filled by explicit
+`switch-to-buffer' and `set-window-buffer' calls, neither of which consults
+this predicate."
+  (not (cmg/sidebar-buffer-p buf)))
+
 (defun cmg/set-frame-buffer-predicate-h (frame)
-  (set-frame-parameter frame 'buffer-predicate
-                       (lambda (buf)
-                         (if (cmg/sidebar-window-p (selected-window))
-                             t
-                           (not (cmg/sidebar-buffer-p buf))))))
+  "Install the sidebar filter on FRAME, re-composing persp-mode's own filter.
+`persp-set-frame-buffer-predicate' wraps whichever `buffer-predicate' it
+finds in its perspective check, so ask it to re-wrap after every install.
+Setting the parameter alone drops that check — on each config reload as well
+as at startup — and `other-buffer' then pulls buffers from other
+perspectives into a main window when one needs a replacement buffer."
+  (let ((frame (or frame (selected-frame))))
+    (set-frame-parameter frame 'buffer-predicate #'cmg/non-sidebar-buffer-predicate)
+    (when (fboundp 'persp-set-frame-buffer-predicate)
+      (persp-set-frame-buffer-predicate frame))))
+
+(cmg/set-frame-buffer-predicate-h (selected-frame))
 (add-hook 'after-make-frame-functions #'cmg/set-frame-buffer-predicate-h)
 
 ;; Force sidebar buffers to only display in sidebar windows
