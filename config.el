@@ -1215,15 +1215,38 @@ already rightmost and has a main window beside it."
               (set-window-parameter bot-win 'side-drawer-bottom t))))
         (cmg/enforce-sidebar-width)))))
 
+(defun cmg/collapse-duplicate-dashboard-windows ()
+  "Delete the extra main windows that show the dashboard.
+The dashboard is where `switch-to-prev-buffer' lands when a window has no
+other buffer left to show, so emptying two splits leaves the same splash
+screen in both.  Keep the leftmost and delete the rest, never the last main
+window."
+  (interactive)
+  (let ((dash (cl-sort (cl-remove-if-not
+                        (lambda (w) (eq (window-buffer w) (doom-fallback-buffer)))
+                        (cmg/main-windows))
+                       #'< :key #'window-left-column)))
+    (when (cdr dash)
+      (dolist (win (cdr dash))
+        (when (and (window-live-p win)
+                   (not (cmg/last-main-window-p)))
+          (delete-window win)))
+      (cmg/enforce-sidebar-width))))
+
 (defvar cmg/sidebar-repair-timer nil)
 (defvar cmg/sidebar-repairing nil)
+(defvar cmg/dashboard-collapse-pending nil
+  "Non-nil when a buffer kill may have left duplicate dashboard windows.")
 
 (defun cmg/sidebar-repair-timer-fn ()
-  "Run the queued sidebar layout repair, guarding against re-entry."
+  "Run the queued window layout repairs, guarding against re-entry."
   (setq cmg/sidebar-repair-timer nil)
   (unless (active-minibuffer-window)
     (let ((cmg/sidebar-repairing t))
-      (with-demoted-errors "Sidebar repair failed: %S"
+      (with-demoted-errors "Window layout repair failed: %S"
+        (when cmg/dashboard-collapse-pending
+          (setq cmg/dashboard-collapse-pending nil)
+          (cmg/collapse-duplicate-dashboard-windows))
         (cmg/repair-sidebar-layout)))))
 
 (defun cmg/schedule-sidebar-repair-h (&rest _)
@@ -1234,6 +1257,19 @@ and debounced so a burst of window changes repairs the layout once."
     (setq cmg/sidebar-repair-timer
           (run-with-idle-timer 0 nil #'cmg/sidebar-repair-timer-fn))))
 (add-hook 'window-configuration-change-hook #'cmg/schedule-sidebar-repair-h)
+
+(defun cmg/note-buffer-kill-h ()
+  "Arm the dashboard collapse when the dying buffer is still on screen.
+`kill-buffer-hook' also runs for the temp buffers Emacs creates constantly,
+so arm only when this buffer still occupies a window — that is the kill that
+can drop a split back to the dashboard.  Keying on a kill at all leaves a
+deliberate split of the dashboard alone: splitting first and choosing a file
+second is normal, and a window change must not delete the new split out from
+under the cursor."
+  (when (get-buffer-window (current-buffer) t)
+    (setq cmg/dashboard-collapse-pending t)
+    (cmg/schedule-sidebar-repair-h)))
+(add-hook 'kill-buffer-hook #'cmg/note-buffer-kill-h)
 
 (defun cmg/delete-other-windows-a (fn &rest args)
   "Consolidate the main windows when `delete-other-windows' runs from the sidebar.
