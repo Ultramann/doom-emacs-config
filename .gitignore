@@ -1,1 +1,3 @@
 sql-connections.el
+*.elc
+test.py
